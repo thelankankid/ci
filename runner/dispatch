@@ -12,6 +12,10 @@ API=${TLK_API:-https://api.github.com}
 POLL=${TLK_POLL:-10}
 IDLE=${TLK_IDLE:-600}
 REPOS=${TLK_REPOS:-} # space-separated names; empty: every private repo the App is installed on
+# Shared tool caches, kept on the host and mounted into every job at /tlk-cache (install.sh makes them; the prune
+# timer drops files unused for 14 days): npm's package cache and Playwright's browsers. npm checks every package
+# against the lockfile's integrity hash, so one repo can't hand another a different package.
+CACHE=${TLK_CACHE:-/srv/tlk-cache}
 state=/run/tlk-runner
 work_root=/srv/tlk-runner
 install -d -m 700 "$state/etag"
@@ -105,16 +109,50 @@ repo_jobs() {
 PUSH_URL=${TLK_PUSH_URL:-}
 PUSH_AUTH=${TLK_PUSH_AUTH:-/etc/tlk-runner/push.curl}
 pushed_at=0
+
+# The runner version in the image, and how far behind GitHub's releases it is (checked hourly). GitHub stops giving
+# jobs to a runner that falls too far behind, so Argus alerts while there's time to bump the image.
+runner_version=$(docker run --rm --entrypoint /home/runner/bin/Runner.Listener "$TLK_IMAGE" --version 2>/dev/null |
+  grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | tail -1) || true
+versions_behind=-1 superseded=0 checked_at=0
+check_version() {
+  local now releases out behind first
+  [ -n "$runner_version" ] || return 0
+  now=$(date +%s)
+  ((now - checked_at >= 3600)) || return 0
+  checked_at=$now
+  releases=$(curl -fsS -m 20 -H 'Accept: application/vnd.github+json' \
+    "$API/repos/actions/runner/releases?per_page=30") || { log "runner releases: no answer"; return 0; }
+  # Releases newer than ours: how many, and when the first of them came out.
+  out=$(jq -r --arg v "$runner_version" '
+    ($v | split(".") | map(tonumber)) as $ours
+    | [.[] | select((.prerelease | not) and (.draft | not))
+           | select((.tag_name | ltrimstr("v") | split(".") | map(tonumber)) > $ours)
+           | .published_at | fromdateiso8601]
+    | "\(length) \(min // 0)"' <<<"$releases") || { log "runner releases: unreadable"; return 0; }
+  read -r behind first <<<"$out"
+  [[ $behind =~ ^[0-9]+$ && $first =~ ^[0-9]+$ ]] || return 0
+  versions_behind=$behind
+  superseded=0
+  ((first > 0)) && superseded=$((now - first))
+  return 0
+}
+
 heartbeat() {
-  local ok=$1 queued=$2 oldest=$3 now age busy
+  local ok=$1 queued=$2 oldest=$3 now age busy disk version_fields=""
   [ -n "$PUSH_URL" ] && [ -s "$PUSH_AUTH" ] || return 0
   now=$(date +%s)
   ((now - pushed_at >= 60)) || return 0
   age=0
   ((oldest > 0)) && age=$((now - oldest))
   busy=$(ours -q | wc -l)
+  check_version
+  ((versions_behind >= 0)) && version_fields=",versions_behind=$versions_behind,version_superseded_seconds=$superseded"
+  # Free space on the disk Docker and the caches use.
+  disk=$(df -P -B1 /var/lib/docker 2>/dev/null | awk 'NR == 2 {printf "disk_free_bytes=%d,disk_free_ratio=%.4f", $4, $4 / $2}')
   if curl -fsS -m 20 -K "$PUSH_AUTH" -H 'Content-Type: text/plain' --data-binary \
-    "tlk_runner,app=ci,host=$(hostname -s) up=1,poll_ok=$ok,busy=$busy,queued=$queued,oldest_queued_seconds=$age,heartbeat_timestamp_seconds=$now ${now}000000000" \
+    "tlk_runner,app=ci,host=$(hostname -s) up=1,poll_ok=$ok,busy=$busy,queued=$queued,oldest_queued_seconds=$age,heartbeat_timestamp_seconds=$now${disk:+,$disk}$version_fields ${now}000000000
+tlk_runner_version,app=ci,host=$(hostname -s),version=${runner_version:-unknown} info=1 ${now}000000000" \
     "$PUSH_URL" >/dev/null; then
     pushed_at=$now
   else
@@ -146,6 +184,7 @@ start_runner() {
     -e ACTIONS_RUNNER_INPUT_JITCONFIG \
     -v /var/run/docker.sock:/var/run/docker.sock --group-add "$docker_gid" \
     -v "$work:$work" \
+    -v "$CACHE:/tlk-cache" -e npm_config_cache=/tlk-cache/npm -e PLAYWRIGHT_BROWSERS_PATH=/tlk-cache/ms-playwright \
     --cap-add NET_ADMIN --device /dev/net/tun \
     --add-host host.docker.internal:host-gateway \
     "$TLK_IMAGE" >/dev/null || { log "$repo: container didn't start"; rm -rf "$work"; return 1; }
