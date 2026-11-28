@@ -39,10 +39,33 @@ What a job gets:
 ## Heartbeat
 
 Once a minute the dispatcher pushes `tlk_runner_*` to Argus (the stack's Influx line endpoint): `up`, `poll_ok`
-(the last pass read GitHub), `busy`, `queued`, `oldest_queued_seconds` and `heartbeat_timestamp_seconds`, labelled
-`app=ci`. Argus alerts when the heartbeat stops (the host is down), a job has waited too long, or GitHub can't be
-read. It needs `TLK_PUSH_URL` in `runner.env` and a metrics:write token in `/etc/tlk-runner/push.curl`
+(the last pass read GitHub), `busy`, `queued`, `oldest_queued_seconds`, `heartbeat_timestamp_seconds`,
+`disk_free_bytes` and `disk_free_ratio` (the disk Docker and the caches use), and, from an hourly look at GitHub's
+runner releases, `versions_behind` and `version_superseded_seconds` (how long since the first release newer than
+the image's runner), labelled `app=ci`; plus `tlk_runner_version_info` with the image's runner version as a label.
+Argus alerts when the heartbeat stops (the host is down), a job has waited too long, GitHub can't be read, the disk
+is nearly full, or the runner has been superseded for two weeks (GitHub stops giving jobs to runners that fall too
+far behind). It needs `TLK_PUSH_URL` in `runner.env` and a metrics:write token in `/etc/tlk-runner/push.curl`
 (`user = "<stack user>:<token>"`); core-infra writes both, with a token Argus mints. Without them nothing is sent.
+
+## Caches
+
+Every job starts in a fresh container, so tools that download what they need would download it every time. Two
+caches live on the host instead, in `/srv/tlk-cache` (owned by the image's runner user), mounted into each job at
+`/tlk-cache`:
+
+| Cache | Set by | Saves |
+| --- | --- | --- |
+| npm's package cache, `/tlk-cache/npm` | `npm_config_cache` | `npm ci` reads packages from disk instead of the registry |
+| Playwright's browsers, `/tlk-cache/ms-playwright` | `PLAYWRIGHT_BROWSERS_PATH` | `npx playwright install` finds Chromium already there |
+
+So on this host a job doesn't use GitHub's npm cache: `node-ci.yml` sets `setup-node`'s `cache: npm` only on
+GitHub's runners, and a repo's own `setup-node` steps do the same
+(`cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}`). Otherwise `setup-node` would upload the whole
+shared cache to that repo's GitHub cache. Both caches are safe for jobs running at once: npm writes by content hash and
+checks every package against the lockfile's integrity hash; Playwright takes a lock while it installs. The prune timer
+deletes cache files no job has read for 14 days. Docker images need no cache of their own: jobs use the host's Docker,
+so an image pulled once stays until it's been unused for 24 hours.
 
 ## Set it up
 
@@ -66,7 +89,8 @@ read. It needs `TLK_PUSH_URL` in `runner.env` and a metrics:write token in `/etc
 | Watch it | Argus alerts on the heartbeat (RunnerHostDown, RunnerPollFailing, RunnerJobsStuck; argus `docs/runbooks.md`). On the VM: `journalctl -u tlk-dispatch -f`. The repo's Settings → Actions → Runners shows its `tlk-…` runner only during a job |
 | See running jobs | `docker ps --filter label=tlk.repo` |
 | Change limits | `TLK_RUNNERS`, `TLK_POLL`, `TLK_IDLE`, `TLK_REPOS` (only these repos) in `/etc/tlk-runner/runner.env`, then `systemctl restart tlk-dispatch` |
-| Update the image | bump this repo's pin in core-infra and run its apply (Actions → Terraform → apply). The apply waits until no job is running (up to 45 minutes; `force` skips it), then rebuilds the VM from scratch (it holds no state); queued jobs run on the new one |
+| Update the image | Dependabot opens the PR for a new runner base image here. Once a change to `runner/` is on main, core-infra's **Runner pin** workflow (daily) opens a PR there that moves `runner_ci_ref` to it; merge it and run core-infra's apply (Actions → Terraform → apply). The apply waits until no job is running (up to 45 minutes; `force` skips it), then rebuilds the VM from scratch (it holds no state); queued jobs run on the new one |
+| Empty the caches | on the VM, `rm -rf /srv/tlk-cache/npm/* /srv/tlk-cache/ms-playwright/*`; they refill on the next jobs |
 | Stop sending a repo's jobs | delete its `CI_RUNNER` variable; queued jobs keep the runner they were queued for |
 
 ## Security

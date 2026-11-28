@@ -46,6 +46,9 @@ chmod 600 "$TLK_APP_KEY"
 
 install -d -m 755 "$lib"
 install -m 755 "$here/dispatch" "$lib/"
+# Shared tool caches, mounted into every job (dispatch): owned by the image's runner user.
+cache=${TLK_CACHE:-/srv/tlk-cache}
+install -d -m 755 -o 1001 -g 1001 "$cache" "$cache/npm" "$cache/ms-playwright"
 
 echo "== image"
 docker build -q -t "$TLK_IMAGE" "$here" >/dev/null

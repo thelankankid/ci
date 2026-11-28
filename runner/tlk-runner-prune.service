@@ -1,5 +1,5 @@
 [Unit]
-Description=Remove what jobs left in Docker (containers, images, volumes, build cache)
+Description=Remove what jobs left in Docker (containers, images, volumes, build cache) and stale cache files
 Requires=docker.service
 After=docker.service
 
@@ -10,3 +10,6 @@ ExecStart=/usr/bin/docker container prune -f --filter until=6h
 ExecStart=/usr/bin/docker image prune -af --filter until=24h --filter label!=tlk-runner
 ExecStart=/usr/bin/docker volume prune -af
 ExecStart=/usr/bin/docker builder prune -af --filter until=24h
+# Shared tool caches (dispatch): drop what no job has read for 14 days.
+ExecStart=/usr/bin/find /srv/tlk-cache -mindepth 2 -type f -atime +14 -delete
+ExecStart=/usr/bin/find /srv/tlk-cache -mindepth 2 -type d -empty -delete
