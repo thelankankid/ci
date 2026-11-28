@@ -18,11 +18,11 @@ concurrency:
 
 jobs:
   node:
-    uses: thelankankid/ci/.github/workflows/node-ci.yml@SHA # v1
+    uses: thelankankid/ci/.github/workflows/node-ci.yml@SHA # vX.Y.Z
     with:
       runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
       # working-directory: status
   hygiene:
-    uses: thelankankid/ci/.github/workflows/hygiene.yml@SHA # v1
+    uses: thelankankid/ci/.github/workflows/hygiene.yml@SHA # vX.Y.Z
     with:
       runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}

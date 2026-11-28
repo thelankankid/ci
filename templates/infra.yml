@@ -4,7 +4,7 @@ name: Infra
 # applies only when run by hand from the default branch (Actions → Infra → Run workflow → apply).
 # Repo variables: TF_PLAN_ROLE_ARN (read-only), TF_ROLE_ARN (apply). The format/validate check lives in ci.yml:
 #   terraform:
-#     uses: thelankankid/ci/.github/workflows/terraform-check.yml@SHA # v1
+#     uses: thelankankid/ci/.github/workflows/terraform-check.yml@SHA # vX.Y.Z
 #     with: { working-directory: terraform, runs-on: "${{ vars.CI_RUNNER || 'ubuntu-latest' }}" }
 
 on:
@@ -30,7 +30,7 @@ jobs:
       contents: read
       id-token: write
       pull-requests: write
-    uses: thelankankid/ci/.github/workflows/terraform.yml@SHA # v1
+    uses: thelankankid/ci/.github/workflows/terraform.yml@SHA # vX.Y.Z
     with:
       action: ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'plan' }}
       working-directory: terraform

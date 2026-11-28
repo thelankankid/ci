@@ -1,5 +1,5 @@
 # Weekly, grouped, so updates arrive as one or two PRs instead of a stream.
-# github-actions also bumps the pinned SHAs of thelankankid/ci's workflows.
+# github-actions also bumps the pinned SHAs of thelankankid/ci's workflows, when ci tags a release (README → Releases).
 version: 2
 updates:
   - package-ecosystem: github-actions

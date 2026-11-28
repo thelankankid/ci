@@ -21,6 +21,6 @@ permissions:
 
 jobs:
   claude:
-    uses: thelankankid/ci/.github/workflows/claude.yml@SHA # v1
+    uses: thelankankid/ci/.github/workflows/claude.yml@SHA # vX.Y.Z
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
