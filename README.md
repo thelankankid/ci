@@ -51,7 +51,24 @@ through a GitHub App, so no personal token is involved. Public repos never use i
 
 ## Changing a workflow
 
-Change it here in a PR (this repo runs its own hygiene check), merge, then let Dependabot open the bump in each
-repo, or bump the SHA by hand. A change that would break callers (a renamed input, a new required script) gets a
-note in the PR and lands in every repo before the old behaviour is removed. Tool images (actionlint, gitleaks) are
-pinned by digest; bump them deliberately.
+Change it here in a PR (this repo runs its own hygiene check), merge, then release it. A change that would break
+callers (a renamed input, a new required script) gets a note in the PR and lands in every repo before the old
+behaviour is removed. Tool images (actionlint, gitleaks) are pinned by digest; bump them deliberately.
+
+## Releases
+
+Callers pin a commit with its tag in the comment: `uses: thelankankid/ci/.github/workflows/node-ci.yml@<sha> # v1.2.0`.
+Dependabot (`github-actions`, weekly) sees a newer tag and opens one PR per repo that moves both. So after a merge
+that callers should get, tag the merge commit:
+
+```bash
+git tag v1.3.0 <merge-sha> && git push origin v1.3.0
+```
+
+- **Patch** (`v1.2.1`): a fix, docs, or the runner host only (`runner/`; that reaches the VM through core-infra's
+  `runner_ci_ref`, not through tags).
+- **Minor** (`v1.3.0`): a new input or workflow; callers need no change.
+- **Major** (`v2.0.0`): callers must change. Avoid it: add the new thing with a default first.
+
+Tags never move. Past ones: `v1.0.0` the first shared workflows (Nov 7 2026), `v1.1.0` the `runs-on` input,
+`v1.2.0` the runner host (Nov 28 2026).
