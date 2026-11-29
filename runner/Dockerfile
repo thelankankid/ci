@@ -31,6 +31,19 @@ RUN set -eux; \
     unzip -q /tmp/awscli.zip -d /tmp; \
     /tmp/aws/install; \
     rm -rf /tmp/aws /tmp/awscli.zip
+# What Playwright's Chromium needs on Ubuntu 24.04: the list `npx playwright install-deps chromium` installs for
+# playwright 1.65 (its ubuntu24.04-x64 tools and chromium packages). With them here, a job runs
+# `npx playwright install chromium` (no --with-deps) and the browser itself comes from the shared cache, so it
+# installs nothing. A new Playwright that needs more: `--with-deps` still works, just slower.
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 \
+      libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+      libxfixes3 libxkbcommon0 libxrandr2 \
+      xvfb fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-cyrillic xfonts-scalable \
+      fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf; \
+    rm -rf /var/lib/apt/lists/*
 USER runner
 
 # Kept by the host's prune timer.

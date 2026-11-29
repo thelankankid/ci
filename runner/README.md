@@ -57,7 +57,7 @@ caches live on the host instead, in `/srv/tlk-cache` (owned by the image's runne
 | Cache | Set by | Saves |
 | --- | --- | --- |
 | npm's package cache, `/tlk-cache/npm` | `npm_config_cache` | `npm ci` reads packages from disk instead of the registry |
-| Playwright's browsers, `/tlk-cache/ms-playwright` | `PLAYWRIGHT_BROWSERS_PATH` | `npx playwright install` finds Chromium already there |
+| Playwright's browsers, `/tlk-cache/ms-playwright` | `PLAYWRIGHT_BROWSERS_PATH` | `npx playwright install chromium` finds Chromium already there. Its system libraries are in the image (`Dockerfile`), so jobs skip `--with-deps` on this host |
 
 So on this host a job doesn't use GitHub's npm cache: `node-ci.yml` sets `setup-node`'s `cache: npm` only on
 GitHub's runners, and a repo's own `setup-node` steps do the same
