@@ -49,6 +49,13 @@ failed, `exited`: the runner quit at once) and `code` (the HTTP or exit status),
 `_` for anything else. The details
 (GitHub's message, the runner's last lines) are in the journal.
 
+**Stale registrations.** Each runner is registered with GitHub before its container starts, and an account's runner
+group holds at most 10,000. A start that fails, or a runner that quits without a job, has its registration removed;
+and every 30 minutes (every 20 after GitHub refuses a config with HTTP 422, the group-full answer) the dispatcher
+removes offline `tlk-*` registrations over 10 minutes old whose container is gone, at most 800 a run to stay inside
+GitHub's rate limit. 30 Nov 2026: a missing job image made every start fail, the group filled, and GitHub refused
+every new runner until this cleared it.
+
 **Self-healing.** After 5 failed starts in a row with none working in between, the dispatcher tries a fix, at most
 one every 15 minutes, in turn: a new App token and fresh cached answers; the job image removed and rebuilt; Docker
 restarted (only when no runner is up). systemd restarts the dispatcher if it stops checking in for 20 minutes
