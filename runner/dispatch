@@ -167,7 +167,7 @@ tlk_runner_version,app=ci,host=$(hostname -s),version=${runner_version:-unknown}
 # labelled with where it failed and a code (both bounded):
 #   config   GitHub refused a runner config: the HTTP status
 #   start    docker run failed: its exit status
-#   exited   the runner quit within EXITED_WITHIN seconds with an error, or within 15 seconds at all: its exit status
+#   exited   the runner quit with an error within EXITED_WITHIN seconds: its exit status
 # The details (GitHub's message, the runner's last lines) go to the journal: journalctl -u tlk-dispatch.
 EXITED_WITHIN=60
 started_ok() { echo ok >>"$state/starts"; }
@@ -271,8 +271,8 @@ watch_runner() {
   began=$(date +%s)
   code=$(docker wait "$name" 2>/dev/null) || code=255
   local took=$(($(date +%s) - began))
-  # A one-job runner whose job was short also ends quickly, but cleanly and not this quickly.
-  if (((code != 0 && took < EXITED_WITHIN) || took < 15)); then
+  # Only an error counts: a one-job runner with a short job ends cleanly within seconds (hygiene takes 8).
+  if ((code != 0 && took < EXITED_WITHIN)); then
     log "$repo: $name quit after ${took}s with status $code; its last lines:"
     docker logs --tail 15 "$name" 2>&1 | sed 's/^/  /' >&2
     start_failed exited "$code"
