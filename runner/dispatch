@@ -172,8 +172,11 @@ tlk_runner_version,app=ci,host=$(hostname -s),version=${runner_version:-unknown}
 EXITED_WITHIN=60
 started_ok() { echo ok >>"$state/starts"; }
 start_failed() {
+  # $3: GitHub's message, made into a short label value (a few fixed strings in practice).
+  local reason
+  reason=$(printf '%s' "${3:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -c 'a-z0-9' '_' | tr -s '_' | sed 's/^_//; s/_$//' | cut -c1-80)
   echo "fail $1 $2" >>"$state/starts"
-  echo "$1 $2 $(date +%s)" >"$state/last_start_error"
+  echo "$1 $2 $(date +%s) ${reason:-none}" >"$state/last_start_error"
   echo x >>"$state/fail_streak"
 }
 # A runner that ran a job: starts work again.
@@ -187,9 +190,10 @@ start_fields() {
   heals=$(cat "$state/heals" 2>/dev/null)
   printf '\ntlk_runner,app=ci,host=%s start_ok=%d,start_failed=%d,fail_streak=%d,heals=%d %d000000000' \
     "$(hostname -s)" "${ok:-0}" "${failed:-0}" "${streak:-0}" "${heals:-0}" "$now"
-  [ -s "$state/last_start_error" ] && read -r stage code at <"$state/last_start_error" || return 0
-  printf '\ntlk_runner_start_error,app=ci,host=%s,stage=%s,code=%s info=1,at_seconds=%d %d000000000' \
-    "$(hostname -s)" "$stage" "$code" "$at" "$now"
+  local reason
+  [ -s "$state/last_start_error" ] && read -r stage code at reason <"$state/last_start_error" || return 0
+  printf '\ntlk_runner_start_error,app=ci,host=%s,stage=%s,code=%s,reason=%s info=1,at_seconds=%d %d000000000' \
+    "$(hostname -s)" "$stage" "$code" "${reason:-none}" "$at" "$now"
 }
 
 # --- Runners -----------------------------------------------------------------------------------------------------
@@ -223,8 +227,12 @@ start_runner() {
   code=${resp##*$'\n'}
   resp=${resp%$'\n'*}
   if [[ $code != 2?? ]]; then
-    log "$repo: no runner config: HTTP $code $(jq -r '.message? // empty' <<<"$resp" 2>/dev/null | head -c 300)"
-    start_failed config "$code"
+    local msg
+    msg=$(jq -r '[.message?, (.errors? // [] | .[] | if type == "object" then (.message // .code // empty) else . end)]
+      | map(select(. != null)) | join(": ")' <<<"$resp" 2>/dev/null | head -c 300)
+    log "$repo: no runner config: HTTP $code $msg"
+    start_failed config "$code" "$msg"
+    [ "$code" = 422 ] && echo x >"$state/prune_now"
     rm -rf "$work"
     return 1
   fi
@@ -248,17 +256,18 @@ start_runner() {
     log "$repo: container didn't start (docker run exited $code)"
     start_failed start "$code"
     docker rm -f "$name" >/dev/null 2>&1
+    unregister "$repo" "$id"
     rm -rf "$work"
     return 1
   }
   log "$repo: started $name"
   started_ok
-  watch_runner "$repo" "$name" &
+  watch_runner "$repo" "$name" "$id" &
 }
 # Waits for a runner's container to end, then removes it. One that quit within EXITED_WITHIN seconds never ran a job:
 # record it, and put its last lines in the journal.
 watch_runner() {
-  local repo=$1 name=$2 began code
+  local repo=$1 name=$2 id=$3 began code
   began=$(date +%s)
   code=$(docker wait "$name" 2>/dev/null) || code=255
   local took=$(($(date +%s) - began))
@@ -267,6 +276,7 @@ watch_runner() {
     log "$repo: $name quit after ${took}s with status $code; its last lines:"
     docker logs --tail 15 "$name" 2>&1 | sed 's/^/  /' >&2
     start_failed exited "$code"
+    unregister "$repo" "$id" # a runner that never took a job stays registered
   else
     runner_worked
   fi
@@ -306,6 +316,48 @@ heal() {
       systemctl restart docker ;;
   esac
 }
+# Removes a runner's registration with GitHub. A one-job runner goes away by itself only after its job; one that never
+# connected stays registered, and an account's runner group holds at most 10,000 (30 Nov 2026: failed starts filled
+# it, and GitHub refused every new runner with HTTP 422).
+unregister() {
+  [ -n "${2:-}" ] && [ "$2" != null ] || return 0
+  api -X DELETE "$API/repos/$TLK_OWNER/$1/actions/runners/$2" >/dev/null 2>&1 || true
+}
+# Removes every offline tlk-* registration more than 10 minutes old whose container is gone, in every repo, at most
+# PRUNE_MAX a run. Runs in the background (one at a time) at start, every 30 minutes, and every 20 after GitHub
+# refuses a config with HTTP 422.
+PRUNE_MAX=${TLK_PRUNE_MAX:-800}
+prune_registrations() {
+  local repo page body now count=0 total=0 stale
+  now=$(date +%s)
+  for repo in $repos; do
+    stale=""
+    for ((page = 1; page <= 100; page++)); do
+      body=$(api "$API/repos/$TLK_OWNER/$repo/actions/runners?per_page=100&page=$page") || break
+      stale+=$(jq -r --argjson now "$now" '.runners[]
+        | select(.status == "offline" and (.name | startswith("tlk-")))
+        | select(($now - ((.name | split("-") | .[-2] | tonumber? ) // $now)) > 600)
+        | "\(.id) \(.name)"' <<<"$body")$'\n'
+      [ "$(jq '.runners | length' <<<"$body")" -lt 100 ] && break
+    done
+    while read -r id name; do
+      [ -n "$id" ] || continue
+      ((total < PRUNE_MAX)) || break
+      docker container inspect "$name" >/dev/null 2>&1 && continue
+      unregister "$repo" "$id"
+      count=$((count + 1)) total=$((total + 1))
+    done <<<"$stale"
+    ((count > 0)) && log "$repo: removed $count stale runner registrations"
+    count=0
+  done
+  echo "$total" >"$state/pruned"
+  log "registration prune: removed $total"
+}
+prune_in_background() {
+  (flock -n 9 || exit 0; prune_registrations) 9>"$state/prune.lock" &
+  date +%s >"$state/pruned_at"
+}
+
 # A runner past TLK_IDLE with no job: its job went away (cancelled, or taken by another runner). Remove it.
 reap() {
   local busy=$1 now name repo id started
@@ -387,6 +439,12 @@ total_queued=0 total_oldest=0
 while :; do
   if poll; then heartbeat 1 "$total_queued" "$total_oldest"; else log "poll failed; retrying"; heartbeat 0 0 0; fi
   heal
+  # GitHub's rate limit (5,000 an hour) bounds it: at most PRUNE_MAX deletions a run, a run every 20 minutes at most.
+  since=$(($(date +%s) - $(cat "$state/pruned_at" 2>/dev/null || echo 0)))
+  if [ -n "$repos" ] && { ((since >= 1800)) || { [ -e "$state/prune_now" ] && ((since >= 1200)); }; }; then
+    rm -f "$state/prune_now"
+    prune_in_background
+  fi
   # systemd restarts the dispatcher if this stops coming (a hung request): WatchdogSec in tlk-dispatch.service.
   systemd-notify --pid=$$ WATCHDOG=1 2>/dev/null || true
   sleep "$POLL"
