@@ -152,12 +152,44 @@ heartbeat() {
   disk=$(df -P -B1 /var/lib/docker 2>/dev/null | awk 'NR == 2 {printf "disk_free_bytes=%d,disk_free_ratio=%.4f", $4, $4 / $2}')
   if curl -fsS -m 20 -K "$PUSH_AUTH" -H 'Content-Type: text/plain' --data-binary \
     "tlk_runner,app=ci,host=$(hostname -s) up=1,poll_ok=$ok,busy=$busy,queued=$queued,oldest_queued_seconds=$age,heartbeat_timestamp_seconds=$now${disk:+,$disk}$version_fields ${now}000000000
-tlk_runner_version,app=ci,host=$(hostname -s),version=${runner_version:-unknown} info=1 ${now}000000000" \
+tlk_runner_version,app=ci,host=$(hostname -s),version=${runner_version:-unknown} info=1 ${now}000000000$(start_fields "$now")" \
     "$PUSH_URL" >/dev/null; then
     pushed_at=$now
+    : >"$state/starts"
   else
     log "heartbeat push failed"
   fi
+}
+
+# --- Why runners didn't start ------------------------------------------------------------------------------------
+# Nothing on the host is reachable from outside, so the heartbeat says how starts went: since the last push, how many
+# runners started and how many failed (start_ok, start_failed), and the last failure as a tlk_runner_start_error line
+# labelled with where it failed and a code (both bounded):
+#   config   GitHub refused a runner config: the HTTP status
+#   start    docker run failed: its exit status
+#   exited   the runner quit within EXITED_WITHIN seconds with an error, or within 15 seconds at all: its exit status
+# The details (GitHub's message, the runner's last lines) go to the journal: journalctl -u tlk-dispatch.
+EXITED_WITHIN=60
+started_ok() { echo ok >>"$state/starts"; }
+start_failed() {
+  echo "fail $1 $2" >>"$state/starts"
+  echo "$1 $2 $(date +%s)" >"$state/last_start_error"
+  echo x >>"$state/fail_streak"
+}
+# A runner that ran a job: starts work again.
+runner_worked() { rm -f "$state/fail_streak" "$state/last_start_error"; }
+start_fields() {
+  local now=$1 ok failed stage code at
+  ok=$(grep -c '^ok' "$state/starts" 2>/dev/null)
+  failed=$(grep -c '^fail' "$state/starts" 2>/dev/null)
+  local streak heals
+  streak=$(wc -l 2>/dev/null <"$state/fail_streak")
+  heals=$(cat "$state/heals" 2>/dev/null)
+  printf '\ntlk_runner,app=ci,host=%s start_ok=%d,start_failed=%d,fail_streak=%d,heals=%d %d000000000' \
+    "$(hostname -s)" "${ok:-0}" "${failed:-0}" "${streak:-0}" "${heals:-0}" "$now"
+  [ -s "$state/last_start_error" ] && read -r stage code at <"$state/last_start_error" || return 0
+  printf '\ntlk_runner_start_error,app=ci,host=%s,stage=%s,code=%s info=1,at_seconds=%d %d000000000' \
+    "$(hostname -s)" "$stage" "$code" "$at" "$now"
 }
 
 # --- Runners -----------------------------------------------------------------------------------------------------
@@ -184,15 +216,26 @@ start_runner() {
   install -d -o 1001 -g 1001 "$work" # the image's runner user
   body=$(jq -nc --arg name "$name" --arg work "$work" --argjson group "${TLK_GROUP_ID:-1}" --argjson labels "$labels_json" \
     '{name: $name, runner_group_id: $group, labels: $labels, work_folder: $work}')
-  resp=$(api -X POST -d "$body" "$API/repos/$TLK_OWNER/$repo/actions/runners/generate-jitconfig") || {
-    log "$repo: no runner config"; rm -rf "$work"; return 1; }
+  local code
+  ensure_token || { start_failed config 0; rm -rf "$work"; return 1; }
+  resp=$(curl_gh "$token" -X POST -d "$body" -w '\n%{http_code}' \
+    "$API/repos/$TLK_OWNER/$repo/actions/runners/generate-jitconfig") || resp=$'\n0'
+  code=${resp##*$'\n'}
+  resp=${resp%$'\n'*}
+  if [[ $code != 2?? ]]; then
+    log "$repo: no runner config: HTTP $code $(jq -r '.message? // empty' <<<"$resp" 2>/dev/null | head -c 300)"
+    start_failed config "$code"
+    rm -rf "$work"
+    return 1
+  fi
   jit=$(jq -r .encoded_jit_config <<<"$resp")
   id=$(jq -r .runner.id <<<"$resp")
   # - The host's Docker, so jobs can run containers.
   # - NET_ADMIN and /dev/net/tun: a job can join the tailnet for itself (tailscale/github-action); the host never does.
   # - host.docker.internal: how a job reaches the ports of a service container it started.
   # The config goes in through the environment, not a file or the command line.
-  ACTIONS_RUNNER_INPUT_JITCONFIG=$jit docker run -d --rm --name "$name" \
+  # No --rm: watch_runner removes it, after reading how it ended.
+  ACTIONS_RUNNER_INPUT_JITCONFIG=$jit docker run -d --name "$name" \
     --label "tlk.repo=$repo" --label "tlk.runner-id=$id" --label "tlk.started=$(date +%s)" \
     -e ACTIONS_RUNNER_INPUT_JITCONFIG \
     -v /var/run/docker.sock:/var/run/docker.sock --group-add "$docker_gid" \
@@ -200,8 +243,68 @@ start_runner() {
     -v "$CACHE:/tlk-cache" -e npm_config_cache=/tlk-cache/npm -e PLAYWRIGHT_BROWSERS_PATH=/tlk-cache/ms-playwright \
     --cap-add NET_ADMIN --device /dev/net/tun \
     --add-host host.docker.internal:host-gateway \
-    "$TLK_IMAGE" >/dev/null || { log "$repo: container didn't start"; rm -rf "$work"; return 1; }
+    "$TLK_IMAGE" >/dev/null || {
+    code=$?
+    log "$repo: container didn't start (docker run exited $code)"
+    start_failed start "$code"
+    docker rm -f "$name" >/dev/null 2>&1
+    rm -rf "$work"
+    return 1
+  }
   log "$repo: started $name"
+  started_ok
+  watch_runner "$repo" "$name" &
+}
+# Waits for a runner's container to end, then removes it. One that quit within EXITED_WITHIN seconds never ran a job:
+# record it, and put its last lines in the journal.
+watch_runner() {
+  local repo=$1 name=$2 began code
+  began=$(date +%s)
+  code=$(docker wait "$name" 2>/dev/null) || code=255
+  local took=$(($(date +%s) - began))
+  # A one-job runner whose job was short also ends quickly, but cleanly and not this quickly.
+  if (((code != 0 && took < EXITED_WITHIN) || took < 15)); then
+    log "$repo: $name quit after ${took}s with status $code; its last lines:"
+    docker logs --tail 15 "$name" 2>&1 | sed 's/^/  /' >&2
+    start_failed exited "$code"
+  else
+    runner_worked
+  fi
+  docker rm -f "$name" >/dev/null 2>&1
+}
+
+# --- Self-healing ------------------------------------------------------------------------------------------------
+# HEAL_AFTER failed starts in a row with none working in between: try the next fix, at most one every HEAL_EVERY
+# seconds, in turn: a new App token and fresh ETags; the job image removed and rebuilt; Docker restarted (only with
+# no runner up, so no job is cut off; this restarts the dispatcher too). The count since boot (heals) and the streak
+# (fail_streak) are in the heartbeat. Argus alerts on a streak whatever this does.
+HEAL_AFTER=${TLK_HEAL_AFTER:-5}
+HEAL_EVERY=${TLK_HEAL_EVERY:-900}
+heal() {
+  local streak last step now
+  [ -s "$state/fail_streak" ] || return 0
+  streak=$(wc -l <"$state/fail_streak")
+  ((streak >= HEAL_AFTER)) || return 0
+  now=$(date +%s)
+  last=$(cat "$state/healed_at" 2>/dev/null || echo 0)
+  ((now - last >= HEAL_EVERY)) || return 0
+  step=$(($(cat "$state/heals" 2>/dev/null || echo 0) % 3))
+  echo "$now" >"$state/healed_at"
+  echo $(($(cat "$state/heals" 2>/dev/null || echo 0) + 1)) >"$state/heals"
+  case $step in
+    0)
+      log "heal: $streak failed starts in a row; getting a new App token and dropping cached answers"
+      token_until=0
+      rm -f "$state"/etag/* ;;
+    1)
+      log "heal: $streak failed starts in a row; removing the job image to rebuild it"
+      docker image rm -f "$TLK_IMAGE" >/dev/null 2>&1
+      ensure_image ;;
+    2)
+      if [ -n "$(ours -q)" ]; then log "heal: runners are up; not restarting Docker"; return 0; fi
+      log "heal: $streak failed starts in a row; restarting Docker (and with it this dispatcher)"
+      systemctl restart docker ;;
+  esac
 }
 # A runner past TLK_IDLE with no job: its job went away (cancelled, or taken by another runner). Remove it.
 reap() {
@@ -215,6 +318,9 @@ reap() {
     docker rm -f "$name" >/dev/null 2>&1
     api -X DELETE "$API/repos/$TLK_OWNER/$repo/actions/runners/$id" >/dev/null || true
   done < <(ours --format '{{.Names}} {{.Label "tlk.repo"}} {{.Label "tlk.runner-id"}} {{.Label "tlk.started"}}')
+  # Runners that ended while no watcher was left to remove them (the dispatcher restarted).
+  local old
+  for old in $(docker ps -aq --filter label=tlk.repo --filter status=exited); do docker rm -f "$old" >/dev/null 2>&1; done
   # Workspaces whose container is gone.
   local dir
   for dir in "$work_root"/tlk-*; do
@@ -269,6 +375,8 @@ poll() {
 
   # Only with every repo's jobs in hand: a busy runner missing from the list would look idle.
   ((complete)) && reap "$all_busy"
+  # One of ours on a job: starts work.
+  [[ " $all_busy " == *" tlk-"* ]] && runner_worked
   local took=$(($(date +%s) - started))
   ((took > 15)) && log "poll took ${took}s"
   return 0
@@ -278,5 +386,8 @@ log "dispatching for $TLK_OWNER, labels $TLK_LABELS, up to $TLK_RUNNERS runners"
 total_queued=0 total_oldest=0
 while :; do
   if poll; then heartbeat 1 "$total_queued" "$total_oldest"; else log "poll failed; retrying"; heartbeat 0 0 0; fi
+  heal
+  # systemd restarts the dispatcher if this stops coming (a hung request): WatchdogSec in tlk-dispatch.service.
+  systemd-notify --pid=$$ WATCHDOG=1 2>/dev/null || true
   sleep "$POLL"
 done

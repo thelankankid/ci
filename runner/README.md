@@ -42,7 +42,16 @@ Once a minute the dispatcher pushes `tlk_runner_*` to Argus (the stack's Influx 
 (the last pass read GitHub), `busy`, `queued`, `oldest_queued_seconds`, `heartbeat_timestamp_seconds`,
 `disk_free_bytes` and `disk_free_ratio` (the disk Docker and the caches use), and, from an hourly look at GitHub's
 runner releases, `versions_behind` and `version_superseded_seconds` (how long since the first release newer than
-the image's runner), labelled `app=ci`; plus `tlk_runner_version_info` with the image's runner version as a label.
+the image's runner), and `start_ok` and `start_failed` (runners started and failed since the last push), labelled
+`app=ci`, `fail_streak` (failed starts in a row) and `heals` (fixes tried since boot); plus `tlk_runner_version_info` with the image's runner version as a label, and `tlk_runner_start_error_info`
+for the last runner that didn't start: `stage` (`config`: GitHub refused a runner config, `start`: `docker run`
+failed, `exited`: the runner quit at once) and `code` (the HTTP or exit status), with `at_seconds`. The details
+(GitHub's message, the runner's last lines) are in the journal.
+
+**Self-healing.** After 5 failed starts in a row with none working in between, the dispatcher tries a fix, at most
+one every 15 minutes, in turn: a new App token and fresh cached answers; the job image removed and rebuilt; Docker
+restarted (only when no runner is up). systemd restarts the dispatcher if it stops checking in for 20 minutes
+(`WatchdogSec`), and whenever it exits. Argus alerts on the streak whatever the fixes do.
 Argus alerts when the heartbeat stops (the host is down), a job has waited too long, GitHub can't be read, the disk
 is nearly full, or the runner has been superseded for two weeks (GitHub stops giving jobs to runners that fall too
 far behind). It needs `TLK_PUSH_URL` in `runner.env` and a metrics:write token in `/etc/tlk-runner/push.curl`
