@@ -172,8 +172,11 @@ tlk_runner_version,app=ci,host=$(hostname -s),version=${runner_version:-unknown}
 EXITED_WITHIN=60
 started_ok() { echo ok >>"$state/starts"; }
 start_failed() {
+  # $3: GitHub's message, made into a short label value (a few fixed strings in practice).
+  local reason
+  reason=$(printf '%s' "${3:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -c 'a-z0-9' '_' | tr -s '_' | sed 's/^_//; s/_$//' | cut -c1-80)
   echo "fail $1 $2" >>"$state/starts"
-  echo "$1 $2 $(date +%s)" >"$state/last_start_error"
+  echo "$1 $2 $(date +%s) ${reason:-none}" >"$state/last_start_error"
   echo x >>"$state/fail_streak"
 }
 # A runner that ran a job: starts work again.
@@ -187,9 +190,10 @@ start_fields() {
   heals=$(cat "$state/heals" 2>/dev/null)
   printf '\ntlk_runner,app=ci,host=%s start_ok=%d,start_failed=%d,fail_streak=%d,heals=%d %d000000000' \
     "$(hostname -s)" "${ok:-0}" "${failed:-0}" "${streak:-0}" "${heals:-0}" "$now"
-  [ -s "$state/last_start_error" ] && read -r stage code at <"$state/last_start_error" || return 0
-  printf '\ntlk_runner_start_error,app=ci,host=%s,stage=%s,code=%s info=1,at_seconds=%d %d000000000' \
-    "$(hostname -s)" "$stage" "$code" "$at" "$now"
+  local reason
+  [ -s "$state/last_start_error" ] && read -r stage code at reason <"$state/last_start_error" || return 0
+  printf '\ntlk_runner_start_error,app=ci,host=%s,stage=%s,code=%s,reason=%s info=1,at_seconds=%d %d000000000' \
+    "$(hostname -s)" "$stage" "$code" "${reason:-none}" "$at" "$now"
 }
 
 # --- Runners -----------------------------------------------------------------------------------------------------
@@ -223,8 +227,11 @@ start_runner() {
   code=${resp##*$'\n'}
   resp=${resp%$'\n'*}
   if [[ $code != 2?? ]]; then
-    log "$repo: no runner config: HTTP $code $(jq -r '.message? // empty' <<<"$resp" 2>/dev/null | head -c 300)"
-    start_failed config "$code"
+    local msg
+    msg=$(jq -r '[.message?, (.errors? // [] | .[] | if type == "object" then (.message // .code // empty) else . end)]
+      | map(select(. != null)) | join(": ")' <<<"$resp" 2>/dev/null | head -c 300)
+    log "$repo: no runner config: HTTP $code $msg"
+    start_failed config "$code" "$msg"
     rm -rf "$work"
     return 1
   fi

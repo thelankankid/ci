@@ -45,7 +45,8 @@ runner releases, `versions_behind` and `version_superseded_seconds` (how long si
 the image's runner), and `start_ok` and `start_failed` (runners started and failed since the last push), labelled
 `app=ci`, `fail_streak` (failed starts in a row) and `heals` (fixes tried since boot); plus `tlk_runner_version_info` with the image's runner version as a label, and `tlk_runner_start_error_info`
 for the last runner that didn't start: `stage` (`config`: GitHub refused a runner config, `start`: `docker run`
-failed, `exited`: the runner quit at once) and `code` (the HTTP or exit status), with `at_seconds`. The details
+failed, `exited`: the runner quit at once) and `code` (the HTTP or exit status), with `at_seconds`; for `config`, `reason` is GitHub's message, lowercased with
+`_` for anything else. The details
 (GitHub's message, the runner's last lines) are in the journal.
 
 **Self-healing.** After 5 failed starts in a row with none working in between, the dispatcher tries a fix, at most
