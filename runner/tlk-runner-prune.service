@@ -7,7 +7,7 @@ After=docker.service
 Type=oneshot
 # The runner image (label tlk-runner) stays; anything else unused for a day goes.
 ExecStart=/usr/bin/docker container prune -f --filter until=6h
-ExecStart=/usr/bin/docker image prune -af --filter until=24h --filter label!=tlk-runner
+ExecStart=/usr/bin/docker image prune -af --filter until=24h --filter label!=tlk-runner=1
 ExecStart=/usr/bin/docker volume prune -af
 ExecStart=/usr/bin/docker builder prune -af --filter until=24h
 # Shared tool caches (dispatch): drop what no job has read for 14 days.

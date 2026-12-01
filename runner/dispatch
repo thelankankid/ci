@@ -161,6 +161,19 @@ tlk_runner_version,app=ci,host=$(hostname -s),version=${runner_version:-unknown}
 }
 
 # --- Runners -----------------------------------------------------------------------------------------------------
+# The job image. If it's gone (removed by a prune, a full disk, by hand), every start fails and jobs wait forever,
+# so rebuild it from the Dockerfile install.sh keeps beside this script before starting any runner.
+BUILD_DIR=${TLK_BUILD_DIR:-/usr/local/lib/tlk-runner/image}
+ensure_image() {
+  docker image inspect "$TLK_IMAGE" >/dev/null 2>&1 && return 0
+  log "image $TLK_IMAGE is missing; rebuilding it from $BUILD_DIR"
+  if docker build -q -t "$TLK_IMAGE" "$BUILD_DIR" >/dev/null; then
+    log "image $TLK_IMAGE rebuilt"
+  else
+    log "image rebuild failed; no runner can start"
+    return 1
+  fi
+}
 ours() { docker ps --filter label=tlk.repo "$@"; }
 start_runner() {
   local repo=$1 name work body resp jit id
@@ -246,6 +259,7 @@ poll() {
   free=$((TLK_RUNNERS - $(ours -q | wc -l)))
   if ((${#want[@]} > free)); then log "at $TLK_RUNNERS runners; $((${#want[@]} - (free > 0 ? free : 0))) job(s) wait"; fi
   local n=0
+  ((${#want[@]} > 0 && free > 0)) && { ensure_image || return 1; }
   for repo in "${want[@]}"; do
     ((n < free)) || break
     start_runner "$repo" &
