@@ -9,6 +9,9 @@ EnvironmentFile=/etc/tlk-runner/runner.env
 ExecStart=/usr/local/lib/tlk-runner/dispatch
 Restart=always
 RestartSec=10
+# The dispatcher checks in every pass; 20 minutes without one (a request that hangs; an image rebuild takes about 5) restarts it.
+WatchdogSec=1200
+NotifyAccess=all
 
 [Install]
 WantedBy=multi-user.target

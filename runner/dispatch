@@ -174,12 +174,19 @@ started_ok() { echo ok >>"$state/starts"; }
 start_failed() {
   echo "fail $1 $2" >>"$state/starts"
   echo "$1 $2 $(date +%s)" >"$state/last_start_error"
+  echo x >>"$state/fail_streak"
 }
+# A runner that ran a job: starts work again.
+runner_worked() { rm -f "$state/fail_streak" "$state/last_start_error"; }
 start_fields() {
   local now=$1 ok failed stage code at
   ok=$(grep -c '^ok' "$state/starts" 2>/dev/null)
   failed=$(grep -c '^fail' "$state/starts" 2>/dev/null)
-  printf '\ntlk_runner,app=ci,host=%s start_ok=%d,start_failed=%d %d000000000' "$(hostname -s)" "${ok:-0}" "${failed:-0}" "$now"
+  local streak heals
+  streak=$(wc -l 2>/dev/null <"$state/fail_streak")
+  heals=$(cat "$state/heals" 2>/dev/null)
+  printf '\ntlk_runner,app=ci,host=%s start_ok=%d,start_failed=%d,fail_streak=%d,heals=%d %d000000000' \
+    "$(hostname -s)" "${ok:-0}" "${failed:-0}" "${streak:-0}" "${heals:-0}" "$now"
   [ -s "$state/last_start_error" ] && read -r stage code at <"$state/last_start_error" || return 0
   printf '\ntlk_runner_start_error,app=ci,host=%s,stage=%s,code=%s info=1,at_seconds=%d %d000000000' \
     "$(hostname -s)" "$stage" "$code" "$at" "$now"
@@ -260,8 +267,44 @@ watch_runner() {
     log "$repo: $name quit after ${took}s with status $code; its last lines:"
     docker logs --tail 15 "$name" 2>&1 | sed 's/^/  /' >&2
     start_failed exited "$code"
+  else
+    runner_worked
   fi
   docker rm -f "$name" >/dev/null 2>&1
+}
+
+# --- Self-healing ------------------------------------------------------------------------------------------------
+# HEAL_AFTER failed starts in a row with none working in between: try the next fix, at most one every HEAL_EVERY
+# seconds, in turn: a new App token and fresh ETags; the job image removed and rebuilt; Docker restarted (only with
+# no runner up, so no job is cut off; this restarts the dispatcher too). The count since boot (heals) and the streak
+# (fail_streak) are in the heartbeat. Argus alerts on a streak whatever this does.
+HEAL_AFTER=${TLK_HEAL_AFTER:-5}
+HEAL_EVERY=${TLK_HEAL_EVERY:-900}
+heal() {
+  local streak last step now
+  [ -s "$state/fail_streak" ] || return 0
+  streak=$(wc -l <"$state/fail_streak")
+  ((streak >= HEAL_AFTER)) || return 0
+  now=$(date +%s)
+  last=$(cat "$state/healed_at" 2>/dev/null || echo 0)
+  ((now - last >= HEAL_EVERY)) || return 0
+  step=$(($(cat "$state/heals" 2>/dev/null || echo 0) % 3))
+  echo "$now" >"$state/healed_at"
+  echo $(($(cat "$state/heals" 2>/dev/null || echo 0) + 1)) >"$state/heals"
+  case $step in
+    0)
+      log "heal: $streak failed starts in a row; getting a new App token and dropping cached answers"
+      token_until=0
+      rm -f "$state"/etag/* ;;
+    1)
+      log "heal: $streak failed starts in a row; removing the job image to rebuild it"
+      docker image rm -f "$TLK_IMAGE" >/dev/null 2>&1
+      ensure_image ;;
+    2)
+      if [ -n "$(ours -q)" ]; then log "heal: runners are up; not restarting Docker"; return 0; fi
+      log "heal: $streak failed starts in a row; restarting Docker (and with it this dispatcher)"
+      systemctl restart docker ;;
+  esac
 }
 # A runner past TLK_IDLE with no job: its job went away (cancelled, or taken by another runner). Remove it.
 reap() {
@@ -275,6 +318,9 @@ reap() {
     docker rm -f "$name" >/dev/null 2>&1
     api -X DELETE "$API/repos/$TLK_OWNER/$repo/actions/runners/$id" >/dev/null || true
   done < <(ours --format '{{.Names}} {{.Label "tlk.repo"}} {{.Label "tlk.runner-id"}} {{.Label "tlk.started"}}')
+  # Runners that ended while no watcher was left to remove them (the dispatcher restarted).
+  local old
+  for old in $(docker ps -aq --filter label=tlk.repo --filter status=exited); do docker rm -f "$old" >/dev/null 2>&1; done
   # Workspaces whose container is gone.
   local dir
   for dir in "$work_root"/tlk-*; do
@@ -329,6 +375,8 @@ poll() {
 
   # Only with every repo's jobs in hand: a busy runner missing from the list would look idle.
   ((complete)) && reap "$all_busy"
+  # One of ours on a job: starts work.
+  [[ " $all_busy " == *" tlk-"* ]] && runner_worked
   local took=$(($(date +%s) - started))
   ((took > 15)) && log "poll took ${took}s"
   return 0
@@ -338,5 +386,8 @@ log "dispatching for $TLK_OWNER, labels $TLK_LABELS, up to $TLK_RUNNERS runners"
 total_queued=0 total_oldest=0
 while :; do
   if poll; then heartbeat 1 "$total_queued" "$total_oldest"; else log "poll failed; retrying"; heartbeat 0 0 0; fi
+  heal
+  # systemd restarts the dispatcher if this stops coming (a hung request): WatchdogSec in tlk-dispatch.service.
+  systemd-notify --pid=$$ WATCHDOG=1 2>/dev/null || true
   sleep "$POLL"
 done
