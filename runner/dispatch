@@ -389,10 +389,13 @@ poll() {
   local started; started=$(date +%s)
   local dir; dir=$(mktemp -d "$state/poll.XXXXXX")
   local repo
+  # Wait for these by pid: a bare `wait` also waits for the registration prune, which runs for minutes.
+  local -a pids=()
   for repo in $repos; do
     (repo_jobs "$repo" >"$dir/$repo.tmp" && mv "$dir/$repo.tmp" "$dir/$repo") &
+    pids+=($!)
   done
-  wait
+  ((${#pids[@]})) && wait "${pids[@]}"
 
   local out queued oldest busy all_busy="" mine idle need complete=1 free
   total_queued=0 total_oldest=0 # globals: the heartbeat reads them
@@ -417,13 +420,15 @@ poll() {
   free=$((TLK_RUNNERS - $(ours -q | wc -l)))
   if ((${#want[@]} > free)); then log "at $TLK_RUNNERS runners; $((${#want[@]} - (free > 0 ? free : 0))) job(s) wait"; fi
   local n=0
+  local -a starts=()
   ((${#want[@]} > 0 && free > 0)) && { ensure_image || return 1; }
   for repo in "${want[@]}"; do
     ((n < free)) || break
     start_runner "$repo" &
+    starts+=($!)
     n=$((n + 1))
   done
-  wait
+  ((${#starts[@]})) && wait "${starts[@]}"
 
   # Only with every repo's jobs in hand: a busy runner missing from the list would look idle.
   ((complete)) && reap "$all_busy"
