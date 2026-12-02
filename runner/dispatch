@@ -86,18 +86,19 @@ list_repos() {
 }
 # Prints "<queued jobs for us> <oldest of them, epoch seconds or 0> <busy runner names, space-separated>" for a repo.
 repo_jobs() {
-  local repo=$1 status runs id jobs mine queued=0 oldest=0 first busy=""
-  for status in queued in_progress; do
-    runs=$(api_get "$API/repos/$TLK_OWNER/$repo/actions/runs?status=$status&per_page=30") || return 1
-    for id in $(jq -r '.workflow_runs[].id' <<<"$runs"); do
-      jobs=$(api_get "$API/repos/$TLK_OWNER/$repo/actions/runs/$id/jobs?filter=latest&per_page=100") || return 1
-      mine=$(jq -c --argjson ours "$labels_json" \
-        '[.jobs[] | select(.status == "queued" and (.labels | length) > 0 and (.labels - $ours) == [])]' <<<"$jobs")
-      queued=$((queued + $(jq length <<<"$mine")))
-      first=$(jq '[.[].created_at // empty | fromdateiso8601] | min // 0' <<<"$mine")
-      if ((first > 0 && (oldest == 0 || first < oldest))); then oldest=$first; fi
-      busy+=" $(jq -r '[.jobs[] | select(.status == "in_progress") | .runner_name // empty] | join(" ")' <<<"$jobs")"
-    done
+  local repo=$1 runs id jobs mine queued=0 oldest=0 first busy=""
+  # The newest runs, unfiltered, and the unfinished ones picked here. GitHub's ?status= filter can return nothing
+  # for runs that are plainly queued (2 Dec 2026: every repo's queue read empty for an hour), and a run can be
+  # queued, pending, waiting, requested or in_progress while it has a job for us.
+  runs=$(api_get "$API/repos/$TLK_OWNER/$repo/actions/runs?per_page=50") || return 1
+  for id in $(jq -r '.workflow_runs[] | select(.status != "completed") | .id' <<<"$runs"); do
+    jobs=$(api_get "$API/repos/$TLK_OWNER/$repo/actions/runs/$id/jobs?filter=latest&per_page=100") || return 1
+    mine=$(jq -c --argjson ours "$labels_json" \
+      '[.jobs[] | select(.status == "queued" and (.labels | length) > 0 and (.labels - $ours) == [])]' <<<"$jobs")
+    queued=$((queued + $(jq length <<<"$mine")))
+    first=$(jq '[.[].created_at // empty | fromdateiso8601] | min // 0' <<<"$mine")
+    if ((first > 0 && (oldest == 0 || first < oldest))); then oldest=$first; fi
+    busy+=" $(jq -r '[.jobs[] | select(.status == "in_progress") | .runner_name // empty] | join(" ")' <<<"$jobs")"
   done
   echo "$queued $oldest$busy"
 }
