@@ -324,9 +324,11 @@ unregister() {
   api -X DELETE "$API/repos/$TLK_OWNER/$1/actions/runners/$2" >/dev/null 2>&1 || true
 }
 # Removes every offline tlk-* registration more than 10 minutes old whose container is gone, in every repo, at most
-# PRUNE_MAX a run. Runs in the background (one at a time) at start, every 30 minutes, and every 20 after GitHub
-# refuses a config with HTTP 422.
-PRUNE_MAX=${TLK_PRUNE_MAX:-800}
+# PRUNE_MAX a run, one a second. Runs in the background (one at a time) at start, every 30 minutes, and every 20 after
+# GitHub refuses a config with HTTP 422. A delete is a write: GitHub allows about 80 a minute and 500 an hour, and
+# going over throttles every request the App makes, the job reads included (2 Dec 2026: 800 a run stopped the host
+# seeing any queued job). 100 a run is at most 300 an hour.
+PRUNE_MAX=${TLK_PRUNE_MAX:-100}
 prune_registrations() {
   local repo page body now count=0 total=0 stale
   now=$(date +%s)
@@ -346,6 +348,7 @@ prune_registrations() {
       docker container inspect "$name" >/dev/null 2>&1 && continue
       unregister "$repo" "$id"
       count=$((count + 1)) total=$((total + 1))
+      sleep 1
     done <<<"$stale"
     ((count > 0)) && log "$repo: removed $count stale runner registrations"
     count=0
@@ -398,10 +401,10 @@ poll() {
   ((${#pids[@]})) && wait "${pids[@]}"
 
   local out queued oldest busy all_busy="" mine idle need complete=1 free
-  total_queued=0 total_oldest=0 # globals: the heartbeat reads them
+  total_queued=0 total_oldest=0 repos_unread=0 # globals: the heartbeat reads them
   local -a want=()
   for repo in $repos; do
-    if [ ! -f "$dir/$repo" ]; then complete=0; continue; fi
+    if [ ! -f "$dir/$repo" ]; then complete=0; repos_unread=$((repos_unread + 1)); continue; fi
     out=$(cat "$dir/$repo")
     read -r queued oldest busy <<<"$out"
     busy=" $busy"
@@ -436,15 +439,18 @@ poll() {
   [[ " $all_busy " == *" tlk-"* ]] && runner_worked
   local took=$(($(date +%s) - started))
   ((took > 15)) && log "poll took ${took}s"
+  ((repos_unread == 0)) || log "couldn't read the jobs of $repos_unread repo(s) (GitHub's answer is in the lines above)"
   return 0
 }
 
 log "dispatching for $TLK_OWNER, labels $TLK_LABELS, up to $TLK_RUNNERS runners"
-total_queued=0 total_oldest=0
+total_queued=0 total_oldest=0 repos_unread=0
 while :; do
-  if poll; then heartbeat 1 "$total_queued" "$total_oldest"; else log "poll failed; retrying"; heartbeat 0 0 0; fi
+  # A pass that couldn't read every repo's jobs is a failed poll (poll_ok 0, so RunnerPollFailing fires): those
+  # repos' jobs wait unseen. It still started runners for the repos it could read.
+  if poll; then heartbeat $((repos_unread == 0 ? 1 : 0)) "$total_queued" "$total_oldest"; else log "poll failed; retrying"; heartbeat 0 0 0; fi
   heal
-  # GitHub's rate limit (5,000 an hour) bounds it: at most PRUNE_MAX deletions a run, a run every 20 minutes at most.
+  # GitHub's write limits bound it: at most PRUNE_MAX deletions a run, a run every 20 minutes at most.
   since=$(($(date +%s) - $(cat "$state/pruned_at" 2>/dev/null || echo 0)))
   if [ -n "$repos" ] && { ((since >= 1800)) || { [ -e "$state/prune_now" ] && ((since >= 1200)); }; }; then
     rm -f "$state/prune_now"
