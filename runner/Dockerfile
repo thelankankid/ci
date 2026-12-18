@@ -1,7 +1,7 @@
 # The image every tlk runner container starts from: GitHub's own runner image plus the tools jobs expect that it
 # lacks. Built on the host by install.sh; a fresh container per job, so nothing a job installs outlives it.
 # Pinned by digest; Dependabot bumps it (.github/dependabot.yml).
-FROM ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
+FROM ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
 
 USER root
 # nodejs: actions that wrap a tool in a Node script call `node` from PATH (hashicorp/setup-terraform's wrapper);
